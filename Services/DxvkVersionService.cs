@@ -45,7 +45,7 @@ public static class DxvkVersionService
         string ascii = Encoding.ASCII.GetString(bytes);
         Match match = Regex.Match(
             ascii,
-            @"DXVK[\s\S]{0,24}?v(?<version>\d+\.\d+\.\d+)",
+            @"DXVK[\s\S]{0,64}?\bv?(?<version>\d+\.\d+\.\d+)\b",
             RegexOptions.CultureInvariant);
 
         return match.Success ? Normalize(match.Groups["version"].Value) : null;

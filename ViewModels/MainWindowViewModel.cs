@@ -635,6 +635,9 @@ public partial class MainWindowViewModel : ObservableObject
     /// </summary>
     private async Task EnsureDlssIvPrerequisitesAsync()
     {
+        if (_isEnsuringDxvk)
+            return;
+
         if (!DlssIv.IsModEnabled || !DlssIv.HasFusionFix || string.IsNullOrWhiteSpace(GameDirectoryPath))
             return;
 
@@ -669,6 +672,10 @@ public partial class MainWindowViewModel : ObservableObject
 
     private bool _isEnsuringDxvk;
 
+    /// <summary>
+    /// Confirms the installed DXVK is at least the latest release required by DLSS-IV,
+    /// installing it from the selected plan if needed.
+    /// </summary>
     private async Task<bool> EnsureLatestDxvkAsync()
     {
         if (_isEnsuringDxvk)
@@ -735,6 +742,14 @@ public partial class MainWindowViewModel : ObservableObject
         }
     }
 
+    private static async Task<bool> IsLatestDxvkInstalledAsync(DxvkInstallPlan plan, string gameDirectory)
+    {
+        string? installedVersion = DxvkVersionService.GetInstalledVersion(gameDirectory);
+        string? latestVersion = await DxvkInstallerService.GetLatestVersionAsync(plan);
+        return latestVersion is not null && installedVersion is not null &&
+               DxvkVersionService.IsAtLeast(installedVersion, latestVersion);
+    }
+
     private List<string> BuildDxvkConfig(DxvkInstallPlan plan)
     {
         var config = new List<string>();
@@ -773,117 +788,127 @@ public partial class MainWindowViewModel : ObservableObject
             return;
         }
 
-        List<string> dxvkConfig = BuildDxvkConfig(plan);
-
-        if (!string.IsNullOrWhiteSpace(GameDirectoryPath))
+        _isEnsuringDxvk = true;
+        try
         {
-            string? installedVersion = DxvkVersionService.GetInstalledVersion(GameDirectoryPath);
-            string? targetVersion = await DxvkInstallerService.GetLatestVersionAsync(plan);
+            List<string> dxvkConfig = BuildDxvkConfig(plan);
 
-            if (installedVersion != null && targetVersion != null &&
-                (plan.Version is not null
-                    ? DxvkVersionService.IsSameVersion(installedVersion, targetVersion)
-                    : DxvkVersionService.IsAtLeast(installedVersion, targetVersion)))
+            if (!string.IsNullOrWhiteSpace(GameDirectoryPath))
             {
-                Logger.Info($" DXVK {installedVersion} is already at least {targetVersion}; writing dxvk.conf only.");
+                string? installedVersion = DxvkVersionService.GetInstalledVersion(GameDirectoryPath);
+                string? targetVersion = await DxvkInstallerService.GetLatestVersionAsync(plan);
 
-                try
+                if (installedVersion != null && targetVersion != null &&
+                    (plan.Version is not null
+                        ? DxvkVersionService.IsSameVersion(installedVersion, targetVersion)
+                        : DxvkVersionService.IsAtLeast(installedVersion, targetVersion)))
                 {
-                    await DxvkInstallerService.WriteConfigAsync(GameDirectoryPath, dxvkConfig);
-                    await MessageBoxService.ShowAsync(
-                        Resources.DxvkAlreadyLatestTitle,
-                        Resources.DxvkAlreadyLatestDescription,
-                        Icon.Info);
+                    Logger.Info($" DXVK {installedVersion} is already at least {targetVersion}; writing dxvk.conf only.");
+
+                    try
+                    {
+                        await DxvkInstallerService.WriteConfigAsync(GameDirectoryPath, dxvkConfig);
+                        await MessageBoxService.ShowAsync(
+                            Resources.DxvkAlreadyLatestTitle,
+                            Resources.DxvkAlreadyLatestDescription,
+                            Icon.Info);
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Error(ex, " Could not write dxvk.conf for the existing DXVK installation.");
+                        await MessageBoxService.ShowErrorAsync(Resources.DxvkConfigErrorTitle, ex.Message);
+                    }
+
+                    if (DlssIv.IsModEnabled && DlssIv.HasFusionFix)
+                    {
+                        bool latestDxvk = await IsLatestDxvkInstalledAsync(plan, GameDirectoryPath);
+                        DlssIv.SetVulkanEnabled(latestDxvk);
+
+                        if (!latestDxvk)
+                            await DlssIv.DisableForUnavailableVulkanAsync();
+                    }
+
+                    return;
                 }
-                catch (Exception ex)
-                {
-                    Logger.Error(ex, " Could not write dxvk.conf for the existing DXVK installation.");
-                    await MessageBoxService.ShowErrorAsync(Resources.DxvkConfigErrorTitle, ex.Message);
-                }
+            }
+
+            IsDxvkPanelEnabled = false;
+
+            Logger.Info(" Removing old files if present.");
+            await DxvkInstallerService.UninstallAsync(_ffixLatest, GameDirectoryPath);
+
+            InstallationState = DxvkState.Installing;
+            IsDxvkButtonDefault = true;
+            IsLaunchOptionsButtonDefault = false;
+            IsDirectoryButtonEnabled = false;
+            IsLaunchOptionsPanelEnabled = false;
+            LaunchOptionsButtonFontWeight = FontWeight.Normal;
+            DxvkButtonWidth = 200;
+            DxvkButtonFontWeight = FontWeight.SemiBold;
+            IsUninstallDxvkVisible = false;
+
+            var progressReceiver = new Progress<int>(percent => { DownloadProgress = percent; });
+            var stateReceiver = new Progress<DxvkState>(state => { InstallationState = state; });
+
+            try
+            {
+                string versionName = plan.LatestToken is null
+                    ? plan.Name
+                    : string.Format(Resources.LatestText, plan.LatestToken);
+
+                Logger.Info($" Installing {versionName}...");
+
+                await DxvkInstallerService.InstallAsync(
+                    plan,
+                    GameDirectoryPath,
+                    _ffixLatest,
+                    dxvkConfig,
+                    progressReceiver,
+                    stateReceiver);
+
+                await MessageBoxService.ShowAsync(
+                    Resources.DXVKInstalledTitle,
+                    string.Format(Resources.DXVKInstalledDescription, versionName),
+                    Icon.Success
+                    );
+                Logger.Info($" {versionName} has been installed!");
+
+                Logger.Debug(" DXVK installed, editing the launch options toggles and enabling the panels back...");
+                InstallationState = DxvkState.Installed;
+                DxvkButtonWidth = 120;
+                IsUninstallDxvkVisible = true;
+                IsDxvkButtonDefault = false;
+                IsLaunchOptionsPanelEnabled = true;
+                IsDirectoryButtonEnabled = true;
+                IsLaunchOptionsButtonDefault = true;
+                DxvkButtonFontWeight = FontWeight.Normal;
+                MonitorDetails = true;
+                IsDxvkPanelEnabled = true;
 
                 if (DlssIv.IsModEnabled && DlssIv.HasFusionFix)
                 {
-                    DlssIv.SetVulkanEnabled(DlssIv.IsVulkanCapable);
+                    bool latestDxvk = await EnsureLatestDxvkAsync();
+                    DlssIv.SetVulkanEnabled(latestDxvk);
 
-                    if (!DlssIv.IsVulkanCapable)
+                    if (!latestDxvk)
                         await DlssIv.DisableForUnavailableVulkanAsync();
                 }
-
-                return;
             }
-        }
-
-        IsDxvkPanelEnabled = false;
-
-        Logger.Info(" Removing old files if present.");
-        await DxvkInstallerService.UninstallAsync(_ffixLatest, GameDirectoryPath);
-
-        InstallationState = DxvkState.Installing;
-        IsDxvkButtonDefault = true;
-        IsLaunchOptionsButtonDefault = false;
-        IsDirectoryButtonEnabled = false;
-        IsLaunchOptionsPanelEnabled = false;
-        LaunchOptionsButtonFontWeight = FontWeight.Normal;
-        DxvkButtonWidth = 200;
-        DxvkButtonFontWeight = FontWeight.SemiBold;
-        IsUninstallDxvkVisible = false;
-
-        var progressReceiver = new Progress<int>(percent => { DownloadProgress = percent; });
-        var stateReceiver = new Progress<DxvkState>(state => { InstallationState = state; });
-
-        try
-        {
-            string versionName = plan.LatestToken is null
-                ? plan.Name
-                : string.Format(Resources.LatestText, plan.LatestToken);
-
-            Logger.Info($" Installing {versionName}...");
-
-            await DxvkInstallerService.InstallAsync(
-                plan,
-                GameDirectoryPath,
-                _ffixLatest,
-                dxvkConfig,
-                progressReceiver,
-                stateReceiver);
-
-            await MessageBoxService.ShowAsync(
-                Resources.DXVKInstalledTitle,
-                string.Format(Resources.DXVKInstalledDescription, versionName),
-                Icon.Success
-                );
-            Logger.Info($" {versionName} has been installed!");
-
-            Logger.Debug(" DXVK installed, editing the launch options toggles and enabling the panels back...");
-            InstallationState = DxvkState.Installed;
-            DxvkButtonWidth = 120;
-            IsUninstallDxvkVisible = true;
-            IsDxvkButtonDefault = false;
-            IsLaunchOptionsPanelEnabled = true;
-            IsDirectoryButtonEnabled = true;
-            IsLaunchOptionsButtonDefault = true;
-            DxvkButtonFontWeight = FontWeight.Normal;
-            MonitorDetails = true;
-            IsDxvkPanelEnabled = true;
-
-            if (DlssIv.IsModEnabled && DlssIv.HasFusionFix)
+            catch (Exception ex)
             {
-                DlssIv.SetVulkanEnabled(DlssIv.IsVulkanCapable);
+                Logger.Error(ex, " DXVK installation failed.");
+                InstallationState = DxvkState.NotInstalled;
 
-                if (!DlssIv.IsVulkanCapable)
+                if (DlssIv.IsModEnabled)
+                {
+                    DlssIv.SetVulkanEnabled(false);
                     await DlssIv.DisableForUnavailableVulkanAsync();
+                }
             }
         }
-        catch (Exception ex)
+        finally
         {
-            Logger.Error(ex, " DXVK installation failed.");
-            InstallationState = DxvkState.NotInstalled;
-
-            if (DlssIv.IsModEnabled)
-            {
-                DlssIv.SetVulkanEnabled(false);
-                await DlssIv.DisableForUnavailableVulkanAsync();
-            }
+            _isEnsuringDxvk = false;
         }
     }
 
